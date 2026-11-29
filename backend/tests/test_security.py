@@ -110,3 +110,27 @@ def test_login_recorded_with_email_and_kpi_role_check(client):
     assert client.get("/api/v1/kpi/summary", headers=head).status_code == 200
     salesman = _login(client, "budi.santoso@duakelinci.id")
     assert client.get("/api/v1/kpi/summary", headers=salesman).status_code == 403
+
+
+def test_hr_leave_approval_scoped_by_region(client):
+    salesman = _login(client, "budi.santoso@duakelinci.id")  # REGION Jabodetabek
+    r = client.post("/api/v1/hr/leave/requests", headers=salesman,
+                    json={"leave_type": "ANNUAL", "start_date": "2027-01-04", "end_date": "2027-01-05"})
+    assert r.status_code == 200, r.text
+    req_id = r.json()["id"]
+    assert client.get("/api/v1/hr/leave/pending", headers=salesman).status_code == 403
+    jabar = _login(client, "hr.jabar@duakelinci.id")  # head_sales REGION Jawa Barat
+    assert all(x["id"] != req_id for x in client.get("/api/v1/hr/leave/pending", headers=jabar).json())
+    assert client.post(f"/api/v1/hr/leave/requests/{req_id}/decision", headers=jabar,
+                       json={"decision": "APPROVE"}).status_code == 403
+    jkt = _login(client, "hr.jabodetabek@duakelinci.id")
+    d = client.post(f"/api/v1/hr/leave/requests/{req_id}/decision", headers=jkt, json={"decision": "APPROVE"})
+    assert d.status_code == 200 and d.json()["status"] == "APPROVED"
+    csv_resp = client.get("/api/v1/hr/attendance/recap", params={"month": "2027-01", "format": "csv"}, headers=jkt)
+    assert csv_resp.status_code == 200 and "budi.santoso@duakelinci.id" in csv_resp.text
+
+
+def test_hr_check_in_outside_geofence_returns_400(client):
+    h = _login(client, "budi.santoso@duakelinci.id")
+    r = client.post("/api/v1/hr/attendance/check-in", headers=h, json={"latitude": 0, "longitude": 0})
+    assert r.status_code == 400 and "batas" in r.json()["detail"]

@@ -21,6 +21,7 @@ from app.services import ops_service
 from app.services import sales_route_service
 from app.services import iot_service
 from app.services import kpi_service
+from app.services import hr_service
 from app import scheduler as daily_scheduler
 from app.security import (get_current_user, require_roles, require_device_key, issue_token,
                           verify_esign_action, init_audit_log, audit_middleware, write_audit,
@@ -48,6 +49,7 @@ app.middleware("http")(audit_middleware)
 def _init_audit():
     init_audit_log()
     kpi_service.ensure_tables()
+    hr_service.init_hr_tables()
 
 
 # --- HEALTH & AUTH ---
@@ -370,6 +372,89 @@ def _dispatch_scheduled_insights(scheduled_for: str) -> None:
 def _start_daily_scheduler():
     if os.getenv("SCHEDULER_ENABLED", "false").lower() in ("1", "true", "yes"):
         daily_scheduler.build_scheduler(_dispatch_scheduled_insights, wms_service.sync_pending_to_qad).start()
+
+# --- HR: CUTI & PRESENSI (EP-06) ---
+from fastapi.responses import Response as _Response
+
+def _hr(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except hr_service.HrError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+def _can_manage(approver: Dict[str, Any], employee_email: str) -> bool:
+    """Approver harus manajer; manajer ber-scope REGION/BRAND hanya untuk karyawan dengan scope yang sama."""
+    if approver.get("role") == ADMIN or approver.get("scope_type") == "NATIONAL":
+        return True
+    emp = dwh_service.get_user_scope(employee_email)
+    return bool(emp and emp.get("scope_type") == approver.get("scope_type")
+                and emp.get("scope_value") == approver.get("scope_value"))
+
+HR_MANAGER = Depends(require_roles(*HOD_ROLES))
+
+@app.get("/api/v1/hr/locations", dependencies=[Depends(get_current_user)])
+def get_hr_locations():
+    return hr_service.list_locations()
+
+@app.post("/api/v1/hr/locations", dependencies=[Depends(require_roles())])
+def post_hr_location(payload: Dict[str, Any] = Body(...)):
+    return _hr(hr_service.upsert_location, payload)
+
+@app.get("/api/v1/hr/leave/balance")
+def get_leave_balance(year: Optional[int] = Query(None), user: Dict[str, Any] = Depends(get_current_user)):
+    return hr_service.get_balance(user["email"], year)
+
+@app.get("/api/v1/hr/leave/requests")
+def get_my_leaves(user: Dict[str, Any] = Depends(get_current_user)):
+    return hr_service.list_leaves(email=user["email"])
+
+@app.post("/api/v1/hr/leave/requests")
+def post_leave_request(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(get_current_user)):
+    return _hr(hr_service.submit_leave, user["email"], payload)
+
+@app.get("/api/v1/hr/leave/pending")
+def get_pending_leaves(user: Dict[str, Any] = HR_MANAGER):
+    rows = hr_service.list_leaves(status="PENDING", exclude_email=user["email"])
+    return [r for r in rows if _can_manage(user, r["email"])]
+
+@app.post("/api/v1/hr/leave/requests/{request_id}/decision")
+def post_leave_decision(request_id: int, payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = HR_MANAGER):
+    req = next((r for r in hr_service.list_leaves() if r["id"] == request_id), None)
+    if not req:
+        raise HTTPException(status_code=404, detail="Pengajuan cuti tidak ditemukan.")
+    if not _can_manage(user, req["email"]):
+        raise HTTPException(status_code=403, detail="Anda tidak berwenang atas karyawan ini.")
+    decision = str(payload.get("decision", "")).upper()
+    if decision not in ("APPROVE", "REJECT"):
+        raise HTTPException(status_code=400, detail="decision harus APPROVE atau REJECT.")
+    return _hr(hr_service.decide_leave, request_id, user["email"], decision == "APPROVE", payload.get("note"))
+
+@app.post("/api/v1/hr/attendance/check-in")
+def post_attendance_check_in(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(get_current_user)):
+    return _hr(hr_service.check_in, user["email"], payload)
+
+@app.post("/api/v1/hr/attendance/check-out")
+def post_attendance_check_out(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(get_current_user)):
+    return _hr(hr_service.check_out, user["email"], payload)
+
+@app.get("/api/v1/hr/attendance/me")
+def get_my_attendance(month: Optional[str] = Query(None), user: Dict[str, Any] = Depends(get_current_user)):
+    return hr_service.list_attendance(email=user["email"], month=month)
+
+@app.get("/api/v1/hr/attendance/recap")
+def get_attendance_recap(month: str = Query(..., description="YYYY-MM"), format: str = Query("json"),
+                         user: Dict[str, Any] = HR_MANAGER):
+    rows = [r for r in _hr(hr_service.monthly_recap, month) if _can_manage(user, r["email"])]
+    if format == "csv":
+        import csv as _csv, io as _io
+        buf = _io.StringIO()
+        fields = ["email", "working_days_in_month", "days_present", "days_incomplete", "leave_days", "total_hours"]
+        w = _csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+        return _Response(content=buf.getvalue(), media_type="text/csv",
+                         headers={"Content-Disposition": f'attachment; filename="rekap_presensi_{month}.csv"'})
+    return rows
 
 # --- KPI KEBERHASILAN BISNIS (BRD §6) ---
 @app.get("/api/v1/kpi/summary", dependencies=[Depends(require_roles(*HOD_ROLES, "brand_manager"))])

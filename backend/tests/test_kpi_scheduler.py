@@ -87,3 +87,41 @@ def test_scheduler_job_failure_does_not_stop_others():
     s.add("good", datetime.time(6, 30), lambda due: ran.append(True))
     s.tick(datetime.datetime(2026, 11, 30, 6, 31, tzinfo=WIB))
     assert ran == [True]
+
+
+def test_iot_alert_sent_to_teams(monkeypatch):
+    from app.services import iot_service
+    sent = {}
+
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=10):
+        sent["url"] = req.full_url
+        sent["body"] = req.data
+        return _Resp()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("IOT_TEAMS_WEBHOOK_URL", "https://teams.example/hook")
+    ts = iot_service._send_alert_teams("Mesin Sangrai 1", "OVERHEAT", "CRITICAL", "Suhu 95C", "2026-11-30 07:00:00 WIB")
+    assert ts and ts.endswith("WIB") and sent["url"] == "https://teams.example/hook"
+    assert b"OVERHEAT" in sent["body"]
+    monkeypatch.delenv("IOT_TEAMS_WEBHOOK_URL")
+    monkeypatch.delenv("TEAMS_WEBHOOK_URL", raising=False)
+    assert iot_service._send_alert_teams("M", "X", "WARNING", "m", "t") is None
+
+
+def test_iot_notify_latency_parses_wib_format(db):
+    conn = connection.get_db()
+    conn.execute("ALTER TABLE iot_alerts ADD COLUMN notified_teams_at TEXT")
+    now = kpi_service.now_wib()
+    conn.execute("INSERT INTO iot_alerts VALUES (?, NULL, ?)", (
+        now.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        (now + datetime.timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S WIB")))
+    conn.commit()
+    conn.close()
+    m = _by_source(kpi_service.summary(30))["iot_alerts.notified_teams_at"]
+    assert m["value"] == 0.5 and m["met"] is True

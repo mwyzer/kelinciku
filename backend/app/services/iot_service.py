@@ -310,6 +310,48 @@ def _send_alert_telegram(machine_name: str, alert_type: str, severity: str, mess
             print(f"[IoT] Gagal kirim Telegram ke {chat_id}: {ex}")
     return sent
 
+def _send_alert_teams(machine_name: str, alert_type: str, severity: str, message: str, ts: str) -> Optional[str]:
+    """Kirim alert ke kanal Teams maintenance (US-28). Mengembalikan waktu terkirim (WIB) atau None.
+
+    Webhook: IOT_TEAMS_WEBHOOK_URL, fallback ke TEAMS_WEBHOOK_URL.
+    """
+    url = (os.getenv("IOT_TEAMS_WEBHOOK_URL") or os.getenv("TEAMS_WEBHOOK_URL") or "").strip()
+    if not url.startswith("http"):
+        return None
+    import json as _json
+    import urllib.request
+    card = {
+        "type": "message",
+        "attachments": [{
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    {"type": "TextBlock", "size": "Medium", "weight": "Bolder",
+                     "color": "Attention" if severity == "CRITICAL" else "Warning",
+                     "text": f"ALERT IoT Pabrik: {alert_type}"},
+                    {"type": "FactSet", "facts": [
+                        {"title": "Mesin", "value": machine_name},
+                        {"title": "Severity", "value": severity},
+                        {"title": "Waktu", "value": ts},
+                    ]},
+                    {"type": "TextBlock", "wrap": True, "text": message},
+                ],
+            },
+        }],
+    }
+    try:
+        req = urllib.request.Request(url, data=_json.dumps(card).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                return _now_str()
+    except Exception as ex:
+        print(f"[IoT] Gagal kirim Teams: {ex}")
+    return None
+
 def _raise_alert(cur, machine: Dict[str, Any], device_id: Optional[str], alert_type: str, severity: str,
                  metric_value: float, threshold_value: float, message: str) -> Optional[Dict[str, Any]]:
     """Membuat alert baru kecuali sudah ada alert sejenis yang belum resolved untuk mesin yang sama (anti-spam)."""
@@ -323,15 +365,16 @@ def _raise_alert(cur, machine: Dict[str, Any], device_id: Optional[str], alert_t
     now_str = _now_str()
     alert_id = f"ALT-{_now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4].upper()}"
     notified = _send_alert_telegram(machine["machine_name"], alert_type, severity, message, now_str)
+    teams_at = _send_alert_teams(machine["machine_name"], alert_type, severity, message, now_str)
     cur.execute("""
         INSERT INTO iot_alerts (
             alert_id, machine_id, device_id, alert_type, severity, metric_value,
-            threshold_value, alert_message, triggered_at, is_notified_telegram
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            threshold_value, alert_message, triggered_at, is_notified_telegram, notified_teams_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (alert_id, machine["machine_id"], device_id, alert_type, severity,
-          float(metric_value), float(threshold_value), message, now_str, notified))
+          float(metric_value), float(threshold_value), message, now_str, notified, teams_at))
     return {"alert_id": alert_id, "alert_type": alert_type, "severity": severity,
-            "message": message, "telegram_sent": notified}
+            "message": message, "telegram_sent": notified, "teams_sent": teams_at is not None}
 
 def _to_float(v) -> Optional[float]:
     try:
@@ -374,6 +417,7 @@ def migrate_legacy_iot_schema():
             ("acknowledged_by", "TEXT", None),
             ("resolved_by", "TEXT", None),
             ("resolution_notes", "TEXT", None),
+            ("notified_teams_at", "TEXT", None),
         ],
         "iot_oee_records": [
             ("production_line", "TEXT", "(SELECT m.production_line FROM iot_machines m WHERE m.machine_id = iot_oee_records.machine_id)"),

@@ -4,8 +4,9 @@ import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { API_BASE } from "../lib/api";
 import { getSession, clearSession, SessionUser } from "../lib/auth";
+import HrTab from "./components/HrTab";
 
-type StaffTab = "sales" | "wms" | "iot";
+type StaffTab = "sales" | "wms" | "iot" | "hr";
 
 export default function StaffPortalPage() {
   const [activeTab, setActiveTab] = useState<StaffTab>("sales");
@@ -308,7 +309,7 @@ export default function StaffPortalPage() {
 
       {/* Desktop / Tablet Tab Pills */}
       <div className="max-w-3xl mx-auto px-4 pt-4">
-        <div className="grid grid-cols-3 gap-2 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-sm">
+        <div className="grid grid-cols-4 gap-2 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-sm">
           <button
             onClick={() => setActiveTab("sales")}
             className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition ${
@@ -340,6 +341,15 @@ export default function StaffPortalPage() {
                 {alerts.length}
               </span>
             )}
+          </button>
+          <button
+            onClick={() => setActiveTab("hr")}
+            className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition ${
+              activeTab === "hr" ? "bg-[#9155FD] text-white shadow" : "text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <i className="fa-solid fa-fingerprint"></i>
+            <span>Presensi & Cuti</span>
           </button>
         </div>
       </div>
@@ -688,6 +698,8 @@ export default function StaffPortalPage() {
             </div>
           </div>
         )}
+
+        {activeTab === "hr" && <HrTab showToast={showToast} />}
       </main>
 
       {/* Mobile Bottom Navigation */}
@@ -718,6 +730,15 @@ export default function StaffPortalPage() {
         >
           <i className="fa-solid fa-industry text-base mb-0.5"></i>
           <span>IoT</span>
+        </button>
+        <button
+          onClick={() => setActiveTab("hr")}
+          className={`flex flex-col items-center text-[11px] font-bold ${
+            activeTab === "hr" ? "text-[#9155FD]" : "text-slate-400"
+          }`}
+        >
+          <i className="fa-solid fa-fingerprint text-base mb-0.5"></i>
+          <span>Presensi</span>
         </button>
       </nav>
     </div>

@@ -694,6 +694,14 @@ export default function HomePage() {
               <i className="fa-solid fa-bullseye text-sm w-4"></i>
               <span>KPI Keberhasilan</span>
             </Link>
+
+            <Link
+              href="/hr"
+              className="flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-semibold text-[#3A3541] hover:bg-slate-50 transition"
+            >
+              <i className="fa-solid fa-user-clock text-sm w-4"></i>
+              <span>HR: Cuti & Presensi</span>
+            </Link>
           </nav>
         </div>
 

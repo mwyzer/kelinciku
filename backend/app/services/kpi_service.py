@@ -17,8 +17,11 @@ def now_wib() -> datetime.datetime:
 def _parse(ts: Optional[str]) -> Optional[datetime.datetime]:
     if not ts:
         return None
+    raw = str(ts).strip()
+    if raw.endswith(" WIB"):
+        raw = raw[:-4]  # format modul IoT: "YYYY-MM-DD HH:MM:SS WIB"
     try:
-        dt = datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00").replace(" ", "T", 1))
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00").replace(" ", "T", 1))
     except ValueError:
         return None
     # Timestamp tanpa zona di modul lama dianggap WIB.
@@ -119,6 +122,19 @@ def dispatch_on_time(since: datetime.datetime) -> Dict[str, Any]:
     return _metric("Insight Teams terkirim sebelum 07.15 WIB", value, 95, "%", False, total, "agent_dispatch_log")
 
 
+def iot_notify_latency(since: datetime.datetime) -> Dict[str, Any]:
+    """BR-06: notifikasi gangguan mesin diterima < 2 menit (alert dibuat -> terkirim ke Teams)."""
+    rows = _query("SELECT triggered_at, notified_teams_at FROM iot_alerts WHERE notified_teams_at IS NOT NULL")
+    minutes = []
+    for r in rows:
+        t, n = _parse(r["triggered_at"]), _parse(r["notified_teams_at"])
+        if t and n and t >= since:
+            minutes.append((n - t).total_seconds() / 60)
+    value = statistics.median(minutes) if minutes else None
+    m = _metric("Median latensi notifikasi alert mesin ke Teams", value, 2, "menit", True, len(minutes), "iot_alerts.notified_teams_at")
+    return m
+
+
 def iot_ack_time(since: datetime.datetime) -> Dict[str, Any]:
     rows = _query("SELECT triggered_at, acknowledged_at FROM iot_alerts WHERE acknowledged_at IS NOT NULL")
     minutes = []
@@ -127,7 +143,7 @@ def iot_ack_time(since: datetime.datetime) -> Dict[str, Any]:
         if t and a and t >= since:
             minutes.append((a - t).total_seconds() / 60)
     value = statistics.median(minutes) if minutes else None
-    return _metric("Median waktu respons alert mesin", value, 2, "menit", True, len(minutes), "iot_alerts")
+    return _metric("Median waktu acknowledge alert mesin", value, 10, "menit", True, len(minutes), "iot_alerts")
 
 
 def fefo_usage(since: datetime.datetime) -> Dict[str, Any]:
@@ -141,5 +157,5 @@ def fefo_usage(since: datetime.datetime) -> Dict[str, Any]:
 def summary(days: int = 30) -> Dict[str, Any]:
     as_of = now_wib()
     since = as_of - datetime.timedelta(days=days)
-    metrics = [adoption(as_of), approval_time(since), dispatch_on_time(since), iot_ack_time(since), fefo_usage(since)]
+    metrics = [adoption(as_of), approval_time(since), dispatch_on_time(since), iot_notify_latency(since), iot_ack_time(since), fefo_usage(since)]
     return {"as_of": as_of.isoformat(), "window_days": days, "metrics": metrics}
