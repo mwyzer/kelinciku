@@ -1,0 +1,97 @@
+"""Test auth token, otorisasi per peran, audit log append-only, dan link e-sign bertanda tangan."""
+import os
+import sqlite3
+
+import pytest
+
+os.environ["AUTH_LOGIN_PASSWORD"] = "rahasia-test"
+os.environ["AUTH_TOKEN_SECRET"] = "secret-test"
+os.environ["IOT_INGEST_KEY"] = "device-key-test"
+os.environ["IOT_MONITOR_ENABLED"] = "false"
+for k in ("DB_TYPE", "DATABASE_URL", "POSTGRES_HOST"):
+    os.environ.pop(k, None)
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app.db import connection, seed  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def client(tmp_path_factory):
+    db = tmp_path_factory.mktemp("db") / "test.db"
+    connection.DB_PATH = db
+    seed.DB_PATH = db
+    seed.init_db()
+    from app.main import app
+    with TestClient(app) as c:
+        yield c
+
+
+def _login(client, email):
+    r = client.post("/api/v1/auth/login", json={"email": email, "password": "rahasia-test"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+def test_login_wrong_password(client):
+    r = client.post("/api/v1/auth/login", json={"email": "admin@duakelinci.id", "password": "salah"})
+    assert r.status_code == 401
+
+
+def test_spoofed_header_rejected(client):
+    r = client.get("/api/v1/auth/me", headers={"X-User-Email": "admin@duakelinci.id"})
+    assert r.status_code == 401
+
+
+def test_tampered_token_rejected(client):
+    h = _login(client, "budi.santoso@duakelinci.id")
+    h["Authorization"] = h["Authorization"][:-2] + "xx"
+    assert client.get("/api/v1/auth/me", headers=h).status_code == 401
+
+
+def test_token_identifies_user(client):
+    r = client.get("/api/v1/auth/me", headers=_login(client, "budi.santoso@duakelinci.id"))
+    assert r.status_code == 200 and r.json()["email"] == "budi.santoso@duakelinci.id"
+
+
+def test_unauthenticated_endpoints_now_closed(client):
+    assert client.get("/api/v1/master/products").status_code == 401
+    assert client.get("/api/v1/wms/transactions").status_code == 401
+    assert client.post("/api/v1/wms/qad/trigger-sync").status_code == 401
+
+
+def test_role_enforced(client):
+    salesman = _login(client, "budi.santoso@duakelinci.id")
+    assert client.get("/api/v1/wms/transactions", headers=salesman).status_code == 403
+    assert client.delete("/api/v1/master/products/X", headers=salesman).status_code == 403
+    wh = _login(client, "bambang.warehouse@duakelinci.id")
+    assert client.get("/api/v1/wms/transactions", headers=wh).status_code == 200
+
+
+def test_iot_ingest_requires_device_key(client):
+    assert client.post("/api/v1/iot/telemetry/ingest", json={}).status_code == 401
+
+
+def test_esign_link_requires_valid_sig(client):
+    r = client.get("/api/v1/esign/email-action",
+                   params={"doc_id": "D1", "email": "a@b.c", "action": "APPROVE", "sig": "palsu"})
+    assert r.status_code == 403
+    from app.security import esign_action_sig, verify_esign_action
+    sig = esign_action_sig("D1", "a@b.c", "APPROVE")
+    assert verify_esign_action(sig, "D1", "a@b.c", "APPROVE")
+    assert not verify_esign_action(sig, "D1", "a@b.c", "REJECT")
+
+
+def test_audit_log_written_and_append_only(client):
+    salesman = _login(client, "budi.santoso@duakelinci.id")
+    client.delete("/api/v1/master/products/X", headers=salesman)
+    conn = sqlite3.connect(str(connection.DB_PATH))
+    row = conn.execute(
+        "SELECT actor_email, status_code FROM audit_log WHERE path = '/api/v1/master/products/X' ORDER BY id DESC"
+    ).fetchone()
+    assert row == ("budi.santoso@duakelinci.id", 403)
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("UPDATE audit_log SET actor_email = 'x'")
+    with pytest.raises(sqlite3.DatabaseError):
+        conn.execute("DELETE FROM audit_log")
+    conn.close()

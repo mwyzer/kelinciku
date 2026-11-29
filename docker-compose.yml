@@ -40,6 +40,10 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-duakelinci_dwh}
       - POSTGRES_USER=${POSTGRES_USER:-duakelinci_user}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD belum diset di .env}
+      - AUTH_LOGIN_PASSWORD=${AUTH_LOGIN_PASSWORD:-}
+      - AUTH_TOKEN_SECRET=${AUTH_TOKEN_SECRET:-}
+      - AUTH_TOKEN_TTL_HOURS=${AUTH_TOKEN_TTL_HOURS:-12}
+      - IOT_INGEST_KEY=${IOT_INGEST_KEY:-}
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-465}
       - SMTP_USER=${SMTP_USER:-}

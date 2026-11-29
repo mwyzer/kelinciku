@@ -1,13 +1,32 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { API_BASE } from "../lib/api";
+import { getSession, clearSession, SessionUser } from "../lib/auth";
 
 type StaffTab = "sales" | "wms" | "iot";
 
 export default function StaffPortalPage() {
   const [activeTab, setActiveTab] = useState<StaffTab>("sales");
-  const [staffEmail, setStaffEmail] = useState("budi.santoso@duakelinci.id");
+  const router = useRouter();
+  const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
+  const [staffEmail, setStaffEmail] = useState("");
+
+  useEffect(() => {
+    const session = getSession();
+    if (!session) {
+      router.replace("/login");
+      return;
+    }
+    setSessionUser(session);
+    setStaffEmail(session.email);
+  }, [router]);
+
+  const handleLogout = () => {
+    clearSession();
+    router.replace("/login");
+  };
   const [toast, setToast] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
   // Sales Route State
@@ -78,6 +97,7 @@ export default function StaffPortalPage() {
   };
 
   useEffect(() => {
+    if (!staffEmail) return;
     if (activeTab === "sales") loadSalesRoute();
     if (activeTab === "wms") loadWms();
     if (activeTab === "iot") loadIot();
@@ -228,6 +248,14 @@ export default function StaffPortalPage() {
   const alerts = iotStatus?.active_alerts || [];
   const machines = iotStatus?.machines || [];
 
+  if (!sessionUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F4F5FA] text-slate-400 text-sm">
+        <i className="fa-solid fa-spinner fa-spin mr-2"></i> Memeriksa sesi...
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F4F5FA] text-[#3A3541] pb-24">
       {/* Top App Bar */}
@@ -246,17 +274,16 @@ export default function StaffPortalPage() {
           </div>
 
           <div className="flex items-center space-x-2">
-            <select
-              value={staffEmail}
-              onChange={(e) => setStaffEmail(e.target.value)}
-              className="text-xs bg-[#F9FAFC] border border-slate-200 rounded-lg px-2 py-1.5 font-semibold max-w-[165px] truncate outline-none focus:ring-1 focus:ring-[#56CA00]"
+            <span className="text-xs font-semibold max-w-[150px] truncate" title={staffEmail}>
+              {sessionUser.full_name.split(" (")[0]}
+            </span>
+            <button
+              onClick={handleLogout}
+              aria-label="Keluar"
+              className="text-xs font-bold px-2.5 py-1.5 rounded-lg border border-[#FF4C51]/40 text-[#FF4C51] hover:bg-[#FF4C51]/10 transition"
             >
-              <option value="budi.santoso@duakelinci.id">Budi (Sales Jakarta)</option>
-              <option value="eko.prasetyo@duakelinci.id">Eko (Sales Surabaya)</option>
-              <option value="surya.picker@duakelinci.id">Surya (Operator Gudang)</option>
-              <option value="agus.wh.bdg@duakelinci.id">Agus (WH Bandung)</option>
-              <option value="teknisi.pati@duakelinci.id">Teknisi Pabrik Pati</option>
-            </select>
+              <i className="fa-solid fa-right-from-bracket"></i>
+            </button>
           </div>
         </div>
       </header>

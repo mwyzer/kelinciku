@@ -20,6 +20,9 @@ from app.services import master_data_service
 from app.services import ops_service
 from app.services import sales_route_service
 from app.services import iot_service
+from app.security import (get_current_user, require_roles, require_device_key, issue_token,
+                          verify_esign_action, init_audit_log, audit_middleware,
+                          SALES_ROLES, WAREHOUSE_ROLES, HOD_ROLES, ADMIN)
 
 app = FastAPI(
     title="Kacang Dua Kelinci - Operational Platform API",
@@ -35,21 +38,14 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-User-Email", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-Device-Key"],
 )
+app.middleware("http")(audit_middleware)
 
-def get_current_user(x_user_email: Optional[str] = Header(None, alias="X-User-Email")) -> Dict[str, Any]:
-    """Identitas user dari header X-User-Email (simulasi SSO sampai SSO asli terpasang).
+@app.on_event("startup")
+def _init_audit():
+    init_audit_log()
 
-    Tidak ada lagi fallback ke akses NATIONAL: header wajib dan email harus terdaftar di user_scope.
-    """
-    email = (x_user_email or "").strip().lower()
-    if not email:
-        raise HTTPException(status_code=401, detail="Header X-User-Email wajib diisi.")
-    user = dwh_service.get_user_scope(email)
-    if not user:
-        raise HTTPException(status_code=403, detail=f"User {email} tidak terdaftar di user_scope.")
-    return user
 
 # --- HEALTH & AUTH ---
 frontend_path = pathlib.Path(__file__).resolve().parent.parent.parent / "frontend" / "public" / "index.html"
@@ -81,6 +77,25 @@ def health_check():
         db_status = f"fail: {e}"
     status = "pass" if db_status == "pass" else "fail"
     return {"status": status, "version": app.version, "timestamp": now, "checks": {"database": db_status}}
+
+@app.post("/api/v1/auth/login")
+def login(payload: Dict[str, Any] = Body(...)):
+    """Login sederhana: email harus terdaftar di user_scope dan password cocok dengan AUTH_LOGIN_PASSWORD.
+
+    Simulasi sampai SSO asli terpasang. Mengembalikan profil + token Bearer bertanda tangan.
+    """
+    import hmac
+    email = str(payload.get("email") or "").strip().lower()
+    password = str(payload.get("password") or "")
+    expected = os.getenv("AUTH_LOGIN_PASSWORD", "")
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="Email dan password wajib diisi.")
+    if not expected:
+        raise HTTPException(status_code=503, detail="AUTH_LOGIN_PASSWORD belum diset di server.")
+    user = dwh_service.get_user_scope(email)
+    if not user or not hmac.compare_digest(password.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Email atau password salah.")
+    return {**user, "token": issue_token(user["email"])}
 
 @app.get("/api/v1/auth/me")
 def get_profile(user: Dict[str, Any] = Depends(get_current_user)):
@@ -200,7 +215,7 @@ def export_sales(
     conn.close()
     return rows
 
-@app.post("/api/v1/dashboard/import-sales-csv")
+@app.post("/api/v1/dashboard/import-sales-csv", dependencies=[Depends(require_roles())])
 def import_sales_csv_endpoint(payload: Dict[str, Any] = Body(...)):
     """
     Import file sales.csv atau data transaksi penjualan baru langsung ke fact_sales DWH.
@@ -342,7 +357,7 @@ def get_demand_forecast(
     return forecast_service.forecast_sales_and_stock(horizon_days, eff_region, eff_brand)
 
 # --- E-SIGNATURE INTERNAL & HOD WORKFLOW ---
-@app.get("/api/v1/esign/documents")
+@app.get("/api/v1/esign/documents", dependencies=[Depends(get_current_user)])
 def list_esign_docs():
     return esign_service.list_all_hod_documents()
 
@@ -359,7 +374,7 @@ def create_hod_doc(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = D
         target_departments=payload.get("target_departments", ["SALES", "MARKETING", "FINANCE"])
     )
 
-@app.post("/api/v1/esign/seed-demo")
+@app.post("/api/v1/esign/seed-demo", dependencies=[Depends(require_roles())])
 def seed_esign_demo():
     esign_service.seed_demo_hod_documents()
     return {"message": "Demo HOD documents seeded"}
@@ -388,8 +403,11 @@ def sign_doc(doc_id: str, user: Dict[str, Any] = Depends(get_current_user)):
 def handle_email_action(
     doc_id: str = Query(...),
     email: str = Query(...),
-    action: str = Query(...) # APPROVE atau REJECT
+    action: str = Query(...), # APPROVE atau REJECT
+    sig: str = Query("")
 ):
+    if not verify_esign_action(sig, doc_id, email, action):
+        return HTMLResponse(content="<h2>Link persetujuan tidak valid atau sudah kedaluwarsa.</h2>", status_code=403)
     doc = esign_service.get_document_by_id(doc_id)
     if not doc:
         return HTMLResponse(content="<h2>Dokumen tidak ditemukan atau telah dihapus.</h2>", status_code=404)
@@ -451,7 +469,7 @@ def handle_email_action(
     """
     return HTMLResponse(content=html_resp)
 
-@app.post("/api/v1/esign/send-approval-email")
+@app.post("/api/v1/esign/send-approval-email", dependencies=[Depends(get_current_user)])
 def send_approval_email(payload: Dict[str, Any] = Body(...)):
     doc_id = payload.get("doc_id")
     target_email = payload.get("email", "muhammad.wyzer@gmail.com")
@@ -475,7 +493,7 @@ def send_approval_email(payload: Dict[str, Any] = Body(...)):
     )
     return res
 
-@app.post("/api/v1/esign/send-telegram-request")
+@app.post("/api/v1/esign/send-telegram-request", dependencies=[Depends(get_current_user)])
 def send_esign_telegram(payload: Dict[str, Any] = Body(...)):
     doc_id = payload.get("doc_id")
     bot_token = payload.get("bot_token")
@@ -502,7 +520,7 @@ def send_esign_telegram(payload: Dict[str, Any] = Body(...)):
 
 
 # --- TELEGRAM BOT INTEGRATION ---
-@app.post("/api/v1/telegram/send")
+@app.post("/api/v1/telegram/send", dependencies=[Depends(require_roles())])
 def send_telegram_bot_message(payload: Dict[str, Any] = Body(...)):
     bot_token = payload.get("bot_token")
     chat_id = payload.get("chat_id")
@@ -518,7 +536,7 @@ def send_telegram_bot_message(payload: Dict[str, Any] = Body(...)):
     )
     return res
 
-@app.get("/api/v1/telegram/detect-chat-id")
+@app.get("/api/v1/telegram/detect-chat-id", dependencies=[Depends(require_roles())])
 def detect_telegram_chat_id(bot_token: str = Query(...)):
     return telegram_service.get_latest_chat_id(bot_token)
 
@@ -527,7 +545,7 @@ def detect_telegram_chat_id(bot_token: str = Query(...)):
 
 
 # --- WMS GUDANG ENHANCED (INBOUND, OUTBOUND, OPNAME, BARCODE, SINKRON QAD) ---
-@app.get("/api/v1/wms/fefo-recommendation")
+@app.get("/api/v1/wms/fefo-recommendation", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_fefo_recommendation(
     warehouse_id: str = Query("WH-BDG"),
     sku: str = Query("Sukro Pedas 100g"),
@@ -535,31 +553,31 @@ def get_fefo_recommendation(
 ):
     return wms_service.get_fefo_picking_recommendation(warehouse_id, sku, qty)
 
-@app.get("/api/v1/wms/transactions")
+@app.get("/api/v1/wms/transactions", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_wms_transactions(warehouse_id: Optional[str] = Query(None), transaction_type: Optional[str] = Query(None)):
     return wms_service.list_inventory_transactions(warehouse_id, transaction_type)
 
-@app.post("/api/v1/wms/inbound")
+@app.post("/api/v1/wms/inbound", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def post_wms_inbound(payload: Dict[str, Any] = Body(...)):
     return wms_service.record_inbound_goods(payload)
 
-@app.post("/api/v1/wms/outbound")
+@app.post("/api/v1/wms/outbound", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def post_wms_outbound(payload: Dict[str, Any] = Body(...)):
     return wms_service.record_outbound_goods(payload)
 
-@app.get("/api/v1/wms/barcode-lookup")
+@app.get("/api/v1/wms/barcode-lookup", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_barcode_lookup(barcode: str = Query(...)):
     return wms_service.lookup_barcode(barcode)
 
-@app.get("/api/v1/wms/opname/sessions")
+@app.get("/api/v1/wms/opname/sessions", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_opname_sessions(warehouse_id: Optional[str] = Query(None)):
     return wms_service.list_opname_sessions(warehouse_id)
 
-@app.post("/api/v1/wms/opname/sessions")
+@app.post("/api/v1/wms/opname/sessions", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def post_opname_session(payload: Dict[str, Any] = Body(...)):
     return wms_service.create_opname_session(payload)
 
-@app.post("/api/v1/wms/opname/submit-count")
+@app.post("/api/v1/wms/opname/submit-count", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def post_opname_count(payload: Dict[str, Any] = Body(...)):
     item_id = int(payload.get("item_id", 0))
     physical_qty = int(payload.get("physical_qty_carton", 0))
@@ -567,34 +585,34 @@ def post_opname_count(payload: Dict[str, Any] = Body(...)):
     counter_email = payload.get("counter_email", "surya.picker@duakelinci.id")
     return wms_service.update_opname_item_count(item_id, physical_qty, barcode, counter_email)
 
-@app.post("/api/v1/wms/qad/trigger-sync")
+@app.post("/api/v1/wms/qad/trigger-sync", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def post_trigger_qad_sync():
     return wms_service.sync_pending_to_qad()
 
 # --- RUTE SALES LAPANGAN & GEOFENCING (CALL PLAN, CHECK-IN GPS, TO) ---
-@app.get("/api/v1/sales-route/daily-plan")
+@app.get("/api/v1/sales-route/daily-plan", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def get_sales_daily_plan(salesman_email: str = Query("budi.santoso@duakelinci.id"), plan_date: Optional[str] = Query(None)):
     return sales_route_service.get_daily_call_plan(salesman_email, plan_date)
 
-@app.post("/api/v1/sales-route/check-in")
+@app.post("/api/v1/sales-route/check-in", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def post_sales_route_check_in(payload: Dict[str, Any] = Body(...)):
     return sales_route_service.process_sales_check_in(payload)
 
-@app.post("/api/v1/sales-route/check-out")
+@app.post("/api/v1/sales-route/check-out", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def post_sales_route_check_out(payload: Dict[str, Any] = Body(...)):
     visit_id = int(payload.get("visit_id", 0))
     return sales_route_service.process_sales_check_out(visit_id, payload)
 
 # --- IOT PABRIK SHOP FLOOR MONITORING (SENSOR, DASHBOARD, ALERT, OEE) ---
-@app.get("/api/v1/iot/live-status")
+@app.get("/api/v1/iot/live-status", dependencies=[Depends(get_current_user)])
 def get_iot_live_status():
     return iot_service.get_live_shopfloor_status()
 
-@app.get("/api/v1/iot/devices/health")
+@app.get("/api/v1/iot/devices/health", dependencies=[Depends(get_current_user)])
 def get_iot_devices_health():
     return iot_service.get_iot_devices_health()
 
-@app.post("/api/v1/iot/telemetry/ingest")
+@app.post("/api/v1/iot/telemetry/ingest", dependencies=[Depends(require_device_key)])
 def post_iot_telemetry(payload: Dict[str, Any] = Body(...)):
     try:
         return iot_service.ingest_sensor_telemetry_enhanced(payload)
@@ -603,39 +621,39 @@ def post_iot_telemetry(payload: Dict[str, Any] = Body(...)):
     except iot_service.IoTNotFound as le:
         raise HTTPException(status_code=404, detail=str(le))
 
-@app.get("/api/v1/iot/telemetry/history")
+@app.get("/api/v1/iot/telemetry/history", dependencies=[Depends(get_current_user)])
 def get_iot_telemetry_history(machine_id: Optional[str] = None, limit: int = Query(500, ge=1, le=5000)):
     return iot_service.get_telemetry_history(machine_id, limit)
 
-@app.get("/api/v1/iot/machines")
+@app.get("/api/v1/iot/machines", dependencies=[Depends(get_current_user)])
 def get_iot_machines(production_line: Optional[str] = None):
     return iot_service.list_machines(production_line)
 
-@app.get("/api/v1/iot/machines/{machine_id}")
+@app.get("/api/v1/iot/machines/{machine_id}", dependencies=[Depends(get_current_user)])
 def get_iot_machine_detail(machine_id: str):
     try:
         return iot_service.get_machine_detail(machine_id)
     except iot_service.IoTNotFound as le:
         raise HTTPException(status_code=404, detail=str(le))
 
-@app.get("/api/v1/iot/devices")
+@app.get("/api/v1/iot/devices", dependencies=[Depends(get_current_user)])
 def get_iot_devices():
     return iot_service.get_iot_devices_health()
 
-@app.get("/api/v1/iot/alerts")
+@app.get("/api/v1/iot/alerts", dependencies=[Depends(get_current_user)])
 def get_iot_alerts(status: Optional[str] = None, machine_id: Optional[str] = None,
                    alert_type: Optional[str] = None, limit: int = Query(200, ge=1, le=2000)):
     return iot_service.list_alerts(status, machine_id, alert_type, limit)
 
-@app.get("/api/v1/iot/alerts/active")
+@app.get("/api/v1/iot/alerts/active", dependencies=[Depends(get_current_user)])
 def get_iot_alerts_active():
     return iot_service.list_alerts("ACTIVE")
 
-@app.post("/api/v1/iot/health-check")
+@app.post("/api/v1/iot/health-check", dependencies=[Depends(get_current_user)])
 def post_iot_health_check():
     return iot_service.run_health_check()
 
-@app.post("/api/v1/iot/oee/calculate")
+@app.post("/api/v1/iot/oee/calculate", dependencies=[Depends(get_current_user)])
 def post_iot_oee_calculate(payload: Dict[str, Any] = Body(...)):
     try:
         shift = iot_service.current_shift()
@@ -651,26 +669,26 @@ def post_iot_oee_calculate(payload: Dict[str, Any] = Body(...)):
     except iot_service.IoTNotFound as le:
         raise HTTPException(status_code=404, detail=str(le))
 
-@app.get("/api/v1/iot/oee-summary")
+@app.get("/api/v1/iot/oee-summary", dependencies=[Depends(get_current_user)])
 def get_iot_oee_summary(date_from: Optional[str] = None, date_to: Optional[str] = None):
     return iot_service.get_oee_summary(date_from, date_to)
 
-@app.get("/api/v1/iot/oee-report")
+@app.get("/api/v1/iot/oee-report", dependencies=[Depends(get_current_user)])
 def get_iot_oee_report(date_from: Optional[str] = None, date_to: Optional[str] = None,
                        machine_id: Optional[str] = None, shift_id: Optional[int] = None,
                        production_line: Optional[str] = None):
     return iot_service.get_oee_report(date_from, date_to, machine_id, shift_id, production_line)
 
-@app.get("/api/v1/iot/production-summary")
+@app.get("/api/v1/iot/production-summary", dependencies=[Depends(get_current_user)])
 def get_iot_production_summary(production_date: Optional[str] = None):
     return iot_service.get_production_summary(production_date)
 
-@app.get("/api/v1/iot/production-report")
+@app.get("/api/v1/iot/production-report", dependencies=[Depends(get_current_user)])
 def get_iot_production_report(date_from: Optional[str] = None, date_to: Optional[str] = None,
                               machine_id: Optional[str] = None):
     return iot_service.get_production_report(date_from, date_to, machine_id)
 
-@app.get("/api/v1/iot/downtime-report")
+@app.get("/api/v1/iot/downtime-report", dependencies=[Depends(get_current_user)])
 def get_iot_downtime_report(date_from: Optional[str] = None, date_to: Optional[str] = None,
                             machine_id: Optional[str] = None):
     return iot_service.get_downtime_report(date_from, date_to, machine_id)
@@ -693,106 +711,106 @@ def _start_iot_monitor():
         import threading
         threading.Thread(target=_iot_background_loop, daemon=True, name="iot-monitor").start()
 
-@app.patch("/api/v1/iot/alerts/{alert_id}/acknowledge")
+@app.patch("/api/v1/iot/alerts/{alert_id}/acknowledge", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES, *HOD_ROLES))])
 def patch_acknowledge_alert(alert_id: str, payload: Dict[str, Any] = Body(...)):
     ack_by = payload.get("acknowledged_by", "teknisi.shift@duakelinci.id")
     return iot_service.acknowledge_iot_alert(alert_id, ack_by)
 
-@app.patch("/api/v1/iot/alerts/{alert_id}/resolve")
+@app.patch("/api/v1/iot/alerts/{alert_id}/resolve", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES, *HOD_ROLES))])
 def patch_resolve_alert(alert_id: str, payload: Dict[str, Any] = Body(...)):
     resolved_by = payload.get("resolved_by", "bambang.teknisi@duakelinci.id")
     notes = payload.get("resolution_notes", "Perbaikan sensor dan pendinginan mesin telah selesai.")
     return iot_service.resolve_iot_alert_enhanced(alert_id, resolved_by, notes)
 
-@app.post("/api/v1/iot/alerts/{alert_id}/resolve")
+@app.post("/api/v1/iot/alerts/{alert_id}/resolve", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES, *HOD_ROLES))])
 def post_resolve_iot_alert(alert_id: str):
     return iot_service.resolve_iot_alert_enhanced(alert_id, "teknisi.shift@duakelinci.id", "Selesai ditangani")
 
 
 
 # --- MASTER DATA MANAGEMENT (MDM) ---
-@app.get("/api/v1/master/products")
+@app.get("/api/v1/master/products", dependencies=[Depends(get_current_user)])
 def get_master_products():
     return master_data_service.list_products()
 
-@app.post("/api/v1/master/products")
+@app.post("/api/v1/master/products", dependencies=[Depends(require_roles())])
 def create_product_endpoint(payload: Dict[str, Any] = Body(...)):
     try:
         return master_data_service.create_product(payload)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-@app.put("/api/v1/master/products/{sku_id}")
+@app.put("/api/v1/master/products/{sku_id}", dependencies=[Depends(require_roles())])
 def update_product_endpoint(sku_id: str, payload: Dict[str, Any] = Body(...)):
     return master_data_service.update_product(sku_id, payload)
 
-@app.delete("/api/v1/master/products/{sku_id}")
+@app.delete("/api/v1/master/products/{sku_id}", dependencies=[Depends(require_roles())])
 def delete_product_endpoint(sku_id: str):
     return master_data_service.delete_product(sku_id)
 
-@app.get("/api/v1/master/outlets")
+@app.get("/api/v1/master/outlets", dependencies=[Depends(get_current_user)])
 def get_master_outlets():
     return master_data_service.list_outlets()
 
-@app.get("/api/v1/master/outlets/transactions")
+@app.get("/api/v1/master/outlets/transactions", dependencies=[Depends(get_current_user)])
 def get_master_outlet_transactions():
     return master_data_service.list_outlet_transactions()
 
-@app.post("/api/v1/master/outlets")
+@app.post("/api/v1/master/outlets", dependencies=[Depends(require_roles())])
 def create_outlet_endpoint(payload: Dict[str, Any] = Body(...)):
     try:
         return master_data_service.create_outlet(payload)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-@app.put("/api/v1/master/outlets/{outlet_id}")
+@app.put("/api/v1/master/outlets/{outlet_id}", dependencies=[Depends(require_roles())])
 def update_outlet_endpoint(outlet_id: str, payload: Dict[str, Any] = Body(...)):
     return master_data_service.update_outlet(outlet_id, payload)
 
-@app.delete("/api/v1/master/outlets/{outlet_id}")
+@app.delete("/api/v1/master/outlets/{outlet_id}", dependencies=[Depends(require_roles())])
 def delete_outlet_endpoint(outlet_id: str):
     return master_data_service.delete_outlet(outlet_id)
 
-@app.get("/api/v1/master/warehouses")
+@app.get("/api/v1/master/warehouses", dependencies=[Depends(get_current_user)])
 def get_master_warehouses():
     return master_data_service.list_warehouses()
 
-@app.post("/api/v1/master/warehouses")
+@app.post("/api/v1/master/warehouses", dependencies=[Depends(require_roles())])
 def create_warehouse_endpoint(payload: Dict[str, Any] = Body(...)):
     try:
         return master_data_service.create_warehouse(payload)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-@app.put("/api/v1/master/warehouses/{warehouse_id}")
+@app.put("/api/v1/master/warehouses/{warehouse_id}", dependencies=[Depends(require_roles())])
 def update_warehouse_endpoint(warehouse_id: str, payload: Dict[str, Any] = Body(...)):
     return master_data_service.update_warehouse(warehouse_id, payload)
 
-@app.delete("/api/v1/master/warehouses/{warehouse_id}")
+@app.delete("/api/v1/master/warehouses/{warehouse_id}", dependencies=[Depends(require_roles())])
 def delete_warehouse_endpoint(warehouse_id: str):
     return master_data_service.delete_warehouse(warehouse_id)
 
 # --- MASTER KARYAWAN (SALES & WAREHOUSE) ---
-@app.get("/api/v1/master/employees")
+@app.get("/api/v1/master/employees", dependencies=[Depends(get_current_user)])
 def get_master_employees(department: Optional[str] = Query(None)):
     return master_data_service.list_employees(department)
 
-@app.post("/api/v1/master/employees")
+@app.post("/api/v1/master/employees", dependencies=[Depends(require_roles())])
 def create_employee_endpoint(payload: Dict[str, Any] = Body(...)):
     try:
         return master_data_service.create_employee(payload)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-@app.put("/api/v1/master/employees/{employee_id}")
+@app.put("/api/v1/master/employees/{employee_id}", dependencies=[Depends(require_roles())])
 def update_employee_endpoint(employee_id: str, payload: Dict[str, Any] = Body(...)):
     return master_data_service.update_employee(employee_id, payload)
 
-@app.delete("/api/v1/master/employees/{employee_id}")
+@app.delete("/api/v1/master/employees/{employee_id}", dependencies=[Depends(require_roles())])
 def delete_employee_endpoint(employee_id: str):
     return master_data_service.delete_employee(employee_id)
 
-@app.post("/api/v1/master/import-csv")
+@app.post("/api/v1/master/import-csv", dependencies=[Depends(require_roles())])
 def import_csv_endpoint(payload: Dict[str, Any] = Body(...)):
     entity_type = payload.get("entity_type", "outlets")
     csv_content = payload.get("csv_content", "")
@@ -801,28 +819,28 @@ def import_csv_endpoint(payload: Dict[str, Any] = Body(...)):
     return master_data_service.import_master_csv(entity_type, csv_content)
 
 # --- OPERATIONAL: FIELD SALES VISITS & GEOFENCING ---
-@app.get("/api/v1/ops/visits")
+@app.get("/api/v1/ops/visits", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def get_sales_visits(salesman_email: Optional[str] = Query(None)):
     return ops_service.list_sales_visits(salesman_email)
 
-@app.post("/api/v1/ops/visits/check-in")
+@app.post("/api/v1/ops/visits/check-in", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def check_in_sales_visit(payload: Dict[str, Any] = Body(...)):
     return ops_service.create_sales_check_in(payload)
 
-@app.post("/api/v1/ops/visits/{visit_id}/complete")
+@app.post("/api/v1/ops/visits/{visit_id}/complete", dependencies=[Depends(require_roles(*SALES_ROLES))])
 def complete_sales_visit_endpoint(visit_id: int, payload: Dict[str, Any] = Body(...)):
     return ops_service.complete_sales_visit(visit_id, payload)
 
 # --- OPERATIONAL: WAREHOUSE STOCK TRANSFERS ---
-@app.get("/api/v1/ops/transfers")
+@app.get("/api/v1/ops/transfers", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_stock_transfers(status: Optional[str] = Query(None)):
     return ops_service.list_stock_transfers(status)
 
-@app.post("/api/v1/ops/transfers")
+@app.post("/api/v1/ops/transfers", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def create_stock_transfer_endpoint(payload: Dict[str, Any] = Body(...)):
     return ops_service.create_stock_transfer(payload)
 
-@app.post("/api/v1/ops/transfers/{transfer_no}/receive")
+@app.post("/api/v1/ops/transfers/{transfer_no}/receive", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def receive_stock_transfer_endpoint(transfer_no: str):
     return ops_service.receive_stock_transfer(transfer_no)
 
