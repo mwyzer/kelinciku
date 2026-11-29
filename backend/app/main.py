@@ -549,9 +549,39 @@ def detect_telegram_chat_id(bot_token: str = Query(...)):
 def get_fefo_recommendation(
     warehouse_id: str = Query("WH-BDG"),
     sku: str = Query("Sukro Pedas 100g"),
-    qty: int = Query(50)
+    qty: int = Query(50, ge=1),
+    as_of: Optional[str] = Query(None, description="Tanggal acuan expiry (YYYY-MM-DD), default hari ini"),
+    min_shelf_days: Optional[int] = Query(None, ge=0),
 ):
-    return wms_service.get_fefo_picking_recommendation(warehouse_id, sku, qty)
+    return wms_service.get_fefo_picking_recommendation(warehouse_id, sku, qty, as_of, min_shelf_days)
+
+def _require_fields(payload: Dict[str, Any], *fields: str) -> None:
+    missing = [f for f in fields if not payload.get(f)]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Field wajib: {', '.join(missing)}")
+
+@app.post("/api/v1/wms/fefo-reserve")
+def post_fefo_reserve(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(require_roles(*WAREHOUSE_ROLES))):
+    """Alokasikan FEFO dan reservasi stoknya agar batch yang sama tidak terambil dua kali."""
+    _require_fields(payload, "warehouse_id", "sku", "qty")
+    return wms_service.get_fefo_picking_recommendation(
+        payload["warehouse_id"], payload["sku"], int(payload["qty"]),
+        payload.get("as_of"), payload.get("min_shelf_days"), reserve=True, reserved_by=user["email"])
+
+@app.get("/api/v1/wms/batch-holds", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
+def get_batch_holds(warehouse_id: Optional[str] = Query(None), active_only: bool = Query(True)):
+    return wms_service.list_batch_holds(warehouse_id, active_only)
+
+@app.post("/api/v1/wms/batch-holds")
+def post_batch_hold(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(require_roles(*WAREHOUSE_ROLES))):
+    _require_fields(payload, "warehouse_id", "sku", "batch_no")
+    return wms_service.hold_batch(payload["warehouse_id"], payload["sku"], payload["batch_no"],
+                                  payload.get("reason", "QC hold"), user["email"])
+
+@app.post("/api/v1/wms/batch-holds/release")
+def post_batch_release(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] = Depends(require_roles(*WAREHOUSE_ROLES))):
+    _require_fields(payload, "warehouse_id", "sku", "batch_no")
+    return wms_service.release_batch(payload["warehouse_id"], payload["sku"], payload["batch_no"], user["email"])
 
 @app.get("/api/v1/wms/transactions", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def get_wms_transactions(warehouse_id: Optional[str] = Query(None), transaction_type: Optional[str] = Query(None)):

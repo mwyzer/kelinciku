@@ -23,6 +23,8 @@ def client(tmp_path_factory):
     seed.DB_PATH = db
     seed.init_db()
     from app.main import app
+    from app.services import wms_service
+    wms_service.init_enhanced_wms_tables()
     with TestClient(app) as c:
         yield c
 
