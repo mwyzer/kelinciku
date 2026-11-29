@@ -163,8 +163,8 @@ async def audit_middleware(request: Request, call_next):
     response = await call_next(request)
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.url.path.startswith("/api/v1"):
         actor = _email_from_authorization(request.headers.get("authorization")) or "anonymous"
-        if request.url.path.startswith("/api/v1/iot/telemetry/ingest"):
-            return response  # telemetri sensor bervolume tinggi, tidak diaudit per request
+        if request.url.path.startswith(("/api/v1/iot/telemetry/ingest", "/api/v1/auth/login")):
+            return response  # telemetri bervolume tinggi; login sudah dicatat oleh endpoint dengan email
         write_audit(actor, request.method, request.url.path, response.status_code,
                     request.client.host if request.client else None, int((time.time() - started) * 1000))
     return response

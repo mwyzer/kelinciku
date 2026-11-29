@@ -20,8 +20,10 @@ from app.services import master_data_service
 from app.services import ops_service
 from app.services import sales_route_service
 from app.services import iot_service
+from app.services import kpi_service
+from app import scheduler as daily_scheduler
 from app.security import (get_current_user, require_roles, require_device_key, issue_token,
-                          verify_esign_action, init_audit_log, audit_middleware,
+                          verify_esign_action, init_audit_log, audit_middleware, write_audit,
                           SALES_ROLES, WAREHOUSE_ROLES, HOD_ROLES, ADMIN)
 
 app = FastAPI(
@@ -45,6 +47,7 @@ app.middleware("http")(audit_middleware)
 @app.on_event("startup")
 def _init_audit():
     init_audit_log()
+    kpi_service.ensure_tables()
 
 
 # --- HEALTH & AUTH ---
@@ -79,7 +82,7 @@ def health_check():
     return {"status": status, "version": app.version, "timestamp": now, "checks": {"database": db_status}}
 
 @app.post("/api/v1/auth/login")
-def login(payload: Dict[str, Any] = Body(...)):
+def login(request: Request, payload: Dict[str, Any] = Body(...)):
     """Login sederhana: email harus terdaftar di user_scope dan password cocok dengan AUTH_LOGIN_PASSWORD.
 
     Simulasi sampai SSO asli terpasang. Mengembalikan profil + token Bearer bertanda tangan.
@@ -93,8 +96,11 @@ def login(payload: Dict[str, Any] = Body(...)):
     if not expected:
         raise HTTPException(status_code=503, detail="AUTH_LOGIN_PASSWORD belum diset di server.")
     user = dwh_service.get_user_scope(email)
+    ip = request.client.host if request.client else None
     if not user or not hmac.compare_digest(password.encode(), expected.encode()):
+        write_audit(email, "POST", "/api/v1/auth/login", 401, ip, 0)
         raise HTTPException(status_code=401, detail="Email atau password salah.")
+    write_audit(user["email"], "POST", "/api/v1/auth/login", 200, ip, 0)
     return {**user, "token": issue_token(user["email"])}
 
 @app.get("/api/v1/auth/me")
@@ -309,6 +315,11 @@ def send_teams_report(
     Mengirimkan Adaptive Card ke Microsoft Teams Webhook atau mencatat antrean dispatch.
     Jika webhook_url diberikan, HTTP POST dikirimkan ke Teams.
     """
+    return _dispatch_teams(user, webhook_url or os.getenv("TEAMS_WEBHOOK_URL"), "MANUAL")
+
+
+def _dispatch_teams(user: Dict[str, Any], webhook_url: Optional[str], trigger: str,
+                    scheduled_for: Optional[str] = None) -> Dict[str, Any]:
     summary = preview_agent_summary(user)
     card = summary["adaptive_card"]
 
@@ -316,7 +327,7 @@ def send_teams_report(
         "recipient_name": user["full_name"],
         "recipient_email": user["email"],
         "delivery_channel": "Microsoft Teams",
-        "timestamp_wib": "2026-11-24 11:55:00 WIB",
+        "timestamp_wib": kpi_service.now_wib().strftime("%Y-%m-%d %H:%M:%S WIB"),
         "status": "DISPATCHED"
     }
 
@@ -338,11 +349,32 @@ def send_teams_report(
         dispatch_result["status"] = "QUEUED_FOR_DELIVERY"
         dispatch_result["note"] = f"Pesan telah diantrekan untuk akun Teams {user['email']}. Menunggu konfigurasi Microsoft Teams Webhook URL resmi."
 
+    kpi_service.log_dispatch(user["email"], trigger, dispatch_result["status"], scheduled_for,
+                             dispatch_result.get("error"))
     return {
         "success": True,
         "dispatch_details": dispatch_result,
         "card_payload": card
     }
+
+def _dispatch_scheduled_insights(scheduled_for: str) -> None:
+    """Kirim ringkasan harian ke setiap manajer sesuai scope-nya (US-12)."""
+    webhook = os.getenv("TEAMS_WEBHOOK_URL")
+    for r in dwh_service.list_users_by_roles(kpi_service.MANAGER_ROLES):
+        try:
+            _dispatch_teams(r, webhook, "SCHEDULED", scheduled_for)
+        except Exception as ex:
+            kpi_service.log_dispatch(r["email"], "SCHEDULED", "FAILED", scheduled_for, str(ex))
+
+@app.on_event("startup")
+def _start_daily_scheduler():
+    if os.getenv("SCHEDULER_ENABLED", "false").lower() in ("1", "true", "yes"):
+        daily_scheduler.build_scheduler(_dispatch_scheduled_insights, wms_service.sync_pending_to_qad).start()
+
+# --- KPI KEBERHASILAN BISNIS (BRD §6) ---
+@app.get("/api/v1/kpi/summary", dependencies=[Depends(require_roles(*HOD_ROLES, "brand_manager"))])
+def get_kpi_summary(days: int = Query(30, ge=1, le=365)):
+    return kpi_service.summary(days)
 
 # --- FORECASTING ENGINE ---
 @app.get("/api/v1/forecast/demand")

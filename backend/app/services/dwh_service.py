@@ -14,6 +14,15 @@ def get_user_scope(email: str) -> Optional[Dict[str, Any]]:
         return dict(row)
     return None
 
+def list_users_by_roles(roles) -> List[Dict[str, Any]]:
+    roles = tuple(roles)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(f"SELECT * FROM user_scope WHERE role IN ({','.join('?' * len(roles))})", roles)
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
 def build_scope_filter(user: Optional[Dict[str, Any]], table_alias: str = "s") -> tuple[str, list]:
     conditions = []
     params = []

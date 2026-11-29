@@ -97,3 +97,16 @@ def test_audit_log_written_and_append_only(client):
     with pytest.raises(sqlite3.DatabaseError):
         conn.execute("DELETE FROM audit_log")
     conn.close()
+
+
+def test_login_recorded_with_email_and_kpi_role_check(client):
+    client.post("/api/v1/auth/login", json={"email": "admin@duakelinci.id", "password": "salah"})
+    head = _login(client, "head.sales@duakelinci.id")
+    conn = sqlite3.connect(str(connection.DB_PATH))
+    rows = conn.execute("SELECT actor_email, status_code FROM audit_log WHERE path = '/api/v1/auth/login'").fetchall()
+    conn.close()
+    assert ("admin@duakelinci.id", 401) in rows and ("head.sales@duakelinci.id", 200) in rows
+    assert ("anonymous", 200) not in rows
+    assert client.get("/api/v1/kpi/summary", headers=head).status_code == 200
+    salesman = _login(client, "budi.santoso@duakelinci.id")
+    assert client.get("/api/v1/kpi/summary", headers=salesman).status_code == 403
