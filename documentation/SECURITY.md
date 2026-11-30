@@ -72,3 +72,52 @@ graph TD
 1. **Minimisasi Data:** Data presensi karyawan hanya menyimpan foto wajah saat check-in dan titik koordinat radius kerja, tanpa merekam riwayat pelacakan lokasi kontinu 24 jam.
 2. **Larangan PII pada AI:** Data yang dikirimkan ke model vLLM hanya berupa angka agregat bisnis. Nama karyawan, NIK, nomor telepon, dan data pribadi lainnya dilarang masuk ke prompt model bahasa.
 3. **Enkripsi Data:** Data saat transit wajib menggunakan TLS 1.2+ atau TLS 1.3. Seluruh volume penyimpanan database dan dokumen MinIO dienkripsi pada media penyimpanan (*AES-256 at-rest*).
+
+---
+
+## 5. Kontrol Keamanan API yang Sudah Diimplementasikan (30 Nov 2026)
+
+Status implementasi sementara sebelum SSO Entra ID terpasang. Kode: `backend/app/security.py` dan `backend/app/hardening.py`.
+
+| Kontrol | Implementasi | Catatan |
+|---|---|---|
+| Autentikasi | Token Bearer bertanda tangan HMAC-SHA256 (`AUTH_TOKEN_SECRET`, TTL `AUTH_TOKEN_TTL_HOURS`). Header `X-User-Email` tidak dipercaya lagi. | Ganti ke OIDC/Entra ID (US-21). Password login masih satu untuk semua (`AUTH_LOGIN_PASSWORD`). |
+| Otorisasi (RBAC) | `require_roles(...)` di setiap endpoint; `admin` selalu diizinkan. | Matriks peran: §2. |
+| Anti-IDOR | Kepemilikan objek dicek di server, bukan dipercaya dari body/query. | Lihat §5.1. |
+| Idempotency | Header `Idempotency-Key` generik + operasi kritis idempoten secara alami. | Lihat §5.2. |
+| Audit trail | Tabel `audit_log` append-only (trigger menolak UPDATE/DELETE), semua request non-GET + login sukses/gagal. | US-31. |
+| Rate limit login | Maks. 5 gagal per (IP, email) per 15 menit → `429` + `Retry-After`. | In-memory: per proses, reset saat restart. |
+| Header keamanan | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cache-Control: no-store` untuk `/api/`, HSTS bila HTTPS. | |
+| Link e-sign email | Parameter `sig` HMAC atas (doc_id, email, aksi), berlaku 7 hari. | |
+| Perangkat IoT | Header `X-Device-Key` dibandingkan constant-time dengan `IOT_INGEST_KEY`. | Rencana: mTLS MQTT. |
+| IP penandatangan | Endpoint sign mencatat IP klien asli (sebelumnya hardcode `127.0.0.1`). | Di belakang proxy, set `--proxy-headers`. |
+
+### 5.1 Anti-IDOR (Insecure Direct Object Reference)
+Prinsip: **identitas selalu diambil dari token**, dan setiap akses ke objek ber-ID dicek kepemilikan/scope-nya. Objek milik orang lain dijawab `404` (bukan `403`) agar keberadaan ID tidak bocor.
+
+| Endpoint | Aturan |
+|---|---|
+| `GET /ops/visits` | Peran `salesman` dipaksa ke email sendiri; parameter `salesman_email` diabaikan. Manajer melihat semua. |
+| `POST /ops/visits/check-in` | `salesman_email`/`salesman_name` dari body ditimpa dengan identitas token. |
+| `POST /ops/visits/{id}/complete` | Salesman hanya bisa menyelesaikan kunjungan miliknya → selain itu `404`. |
+| `POST /esign/documents/{id}/sign` | Hanya signer terdaftar dengan status `CURRENT` (giliran berurutan). |
+| `POST /hr/leave/requests/{id}/decision` | Hanya manajer dalam scope peran/wilayah; tidak boleh menyetujui cuti sendiri. |
+| `GET /hr/attendance/me`, `/hr/leave/requests` | Selalu data milik pemegang token. |
+
+### 5.2 Idempotency
+1. **Header `Idempotency-Key`** (opsional, maks. 128 karakter) pada `POST/PUT/PATCH/DELETE /api/v1/*`:
+   - Disimpan di tabel `idempotency_keys` per (aktor, method, path, key) selama 24 jam — key milik user lain tidak saling memengaruhi.
+   - Retry dengan key + body sama → respons tersimpan dikembalikan tanpa eksekusi ulang, header `Idempotent-Replayed: true`.
+   - Key sama dengan body berbeda → `422`. Request pertama masih berjalan → `409`.
+   - Respons `5xx` tidak disimpan sehingga klien boleh retry.
+   - Klien sebaiknya membuat satu UUID per aksi pengguna (bukan per percobaan) dan memakainya ulang saat retry.
+2. **Idempoten secara alami** pada operasi yang memutasi stok atau status:
+   - `POST /ops/transfers/{no}/receive`: `UPDATE ... WHERE status != 'RECEIVED'` (kunci optimistik); panggilan ulang mengembalikan `already_received: true` tanpa memutasi `fact_stock` dua kali. Transfer tidak ada → `404`.
+   - `POST /ops/visits/{id}/complete`: kunjungan yang sudah `COMPLETED` tidak ditimpa (`already_completed: true`).
+   - Presensi HR: unik per (email, tanggal); keputusan cuti hanya dari status `PENDING`; e-sign hanya dari status `CURRENT`.
+
+### 5.3 Risiko yang masih terbuka
+- Password login bersama → wajib diganti SSO sebelum produksi.
+- Rate limiter dan penjadwal in-process → jalankan satu worker, atau pindahkan state ke Redis.
+- GPS presensi dan kunjungan masih bisa dipalsukan dari perangkat (mitigasi: foto + audit, deteksi anomali).
+- Skrip lama (`frontend/public/index.html`, `scripts/test_api.py`, `scripts/test_all_modules.py`) masih memakai `X-User-Email` dan akan ditolak.

@@ -4,6 +4,23 @@ Format: entri terbaru di atas. Setiap entri: tanggal, ringkasan, detail, keputus
 
 ---
 
+## 2026-11-30
+
+### Auth token, FEFO, KPI, scheduler, HR, IoT→Teams, lalu security/IDOR/idempotency
+**Dikerjakan:**
+- Token Bearer HMAC menggantikan header `X-User-Email`; `require_roles` di semua endpoint; `audit_log` append-only (US-10, US-31).
+- FEFO melewati batch kedaluwarsa/umur pendek/ON_HOLD, plus reservasi stok dan batch hold (US-18).
+- KPI BRD §6 (`/api/v1/kpi/summary`, halaman `/kpi`) dan penjadwal harian WIB 06:30 QAD / 07:00 Teams.
+- Modul HR: cuti dengan saldo dan approval, presensi geofence 100 m + foto, rekap CSV (US-23, US-24). Alert IoT dikirim ke Teams (US-28).
+- Anti-IDOR kunjungan sales, `Idempotency-Key` generik, transfer stok tidak bisa diterima dua kali, rate limit login, header keamanan. Detail: [SECURITY.md §5](SECURITY.md).
+- pytest backend: 38 lulus.
+
+**Tindak lanjut:**
+- [ ] Ganti password login bersama dengan SSO Entra ID.
+- [ ] Perbarui `frontend/public/index.html`, `scripts/test_api.py`, `scripts/test_all_modules.py` ke token Bearer.
+- [ ] Isi koordinat lokasi kerja HR yang asli.
+- [ ] Frontend mengirim `Idempotency-Key` per aksi pengguna pada form kritis.
+
 ## 2026-11-26
 
 ### Pengetatan keamanan API & perbaikan FEFO
@@ -20,7 +37,7 @@ Format: entri terbaru di atas. Setiap entri: tanggal, ringkasan, detail, keputus
 - [ ] Cabut Gmail App Password lama yang sempat ter-commit ke repo publik; isi yang baru di `.env`.
 - [ ] Ganti `POSTGRES_PASSWORD` di `.env` dan di volume Postgres yang sudah ada.
 - [ ] Bersihkan history git dari kredensial lama (perlu force push) atau jadikan repo private.
-- [ ] Ganti header `X-User-Email` dengan SSO sungguhan (OIDC/JWT); banyak endpoint (WMS, IoT, master data, Telegram, sales route) belum memakai auth sama sekali.
+- [x] ~~Ganti header `X-User-Email`~~: diganti token Bearer + `require_roles` di semua endpoint (2026-11-30). SSO asli masih tertunda.
 
 ## 2026-11-24
 

@@ -26,6 +26,8 @@ from app import scheduler as daily_scheduler
 from app.security import (get_current_user, require_roles, require_device_key, issue_token,
                           verify_esign_action, init_audit_log, audit_middleware, write_audit,
                           SALES_ROLES, WAREHOUSE_ROLES, HOD_ROLES, ADMIN)
+from app.hardening import (idempotency_middleware, security_headers_middleware,
+                           init_idempotency_table, login_limiter)
 
 app = FastAPI(
     title="Kacang Dua Kelinci - Operational Platform API",
@@ -41,13 +43,17 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Device-Key"],
+    allow_headers=["Content-Type", "Authorization", "X-Device-Key", "Idempotency-Key"],
+    expose_headers=["Idempotent-Replayed", "Retry-After"],
 )
+app.middleware("http")(idempotency_middleware)
 app.middleware("http")(audit_middleware)
+app.middleware("http")(security_headers_middleware)
 
 @app.on_event("startup")
 def _init_audit():
     init_audit_log()
+    init_idempotency_table()
     kpi_service.ensure_tables()
     hr_service.init_hr_tables()
 
@@ -97,11 +103,14 @@ def login(request: Request, payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail="Email dan password wajib diisi.")
     if not expected:
         raise HTTPException(status_code=503, detail="AUTH_LOGIN_PASSWORD belum diset di server.")
-    user = dwh_service.get_user_scope(email)
     ip = request.client.host if request.client else None
+    login_limiter.check(ip, email)
+    user = dwh_service.get_user_scope(email)
     if not user or not hmac.compare_digest(password.encode(), expected.encode()):
+        login_limiter.fail(ip, email)
         write_audit(email, "POST", "/api/v1/auth/login", 401, ip, 0)
         raise HTTPException(status_code=401, detail="Email atau password salah.")
+    login_limiter.reset(ip, email)
     write_audit(user["email"], "POST", "/api/v1/auth/login", 200, ip, 0)
     return {**user, "token": issue_token(user["email"])}
 
@@ -507,12 +516,12 @@ def create_esign_doc(payload: Dict[str, Any] = Body(...), user: Dict[str, Any] =
     )
 
 @app.post("/api/v1/esign/documents/{doc_id}/sign")
-def sign_doc(doc_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+def sign_doc(doc_id: str, request: Request, user: Dict[str, Any] = Depends(get_current_user)):
     return esign_service.sign_document(
         doc_id=doc_id,
         signer_email=user["email"],
         signer_name=user["full_name"],
-        ip_address="127.0.0.1"
+        ip_address=request.client.host if request.client else "unknown"
     )
 
 # --- EMAIL INTERACTIVE SIGN / REJECT ENDPOINTS ---
@@ -966,17 +975,32 @@ def import_csv_endpoint(payload: Dict[str, Any] = Body(...)):
     return master_data_service.import_master_csv(entity_type, csv_content)
 
 # --- OPERATIONAL: FIELD SALES VISITS & GEOFENCING ---
-@app.get("/api/v1/ops/visits", dependencies=[Depends(require_roles(*SALES_ROLES))])
-def get_sales_visits(salesman_email: Optional[str] = Query(None)):
+def _is_salesman(user: Dict[str, Any]) -> bool:
+    return user.get("role") == "salesman"
+
+@app.get("/api/v1/ops/visits")
+def get_sales_visits(salesman_email: Optional[str] = Query(None),
+                     user: Dict[str, Any] = Depends(require_roles(*SALES_ROLES))):
+    # Anti-IDOR: salesman hanya boleh melihat kunjungannya sendiri.
+    if _is_salesman(user):
+        salesman_email = user["email"]
     return ops_service.list_sales_visits(salesman_email)
 
-@app.post("/api/v1/ops/visits/check-in", dependencies=[Depends(require_roles(*SALES_ROLES))])
-def check_in_sales_visit(payload: Dict[str, Any] = Body(...)):
+@app.post("/api/v1/ops/visits/check-in")
+def check_in_sales_visit(payload: Dict[str, Any] = Body(...),
+                         user: Dict[str, Any] = Depends(require_roles(*SALES_ROLES))):
+    # Identitas diambil dari token, bukan dari body (cegah check-in atas nama orang lain).
+    payload = {**payload, "salesman_email": user["email"], "salesman_name": user.get("full_name") or user["email"]}
     return ops_service.create_sales_check_in(payload)
 
-@app.post("/api/v1/ops/visits/{visit_id}/complete", dependencies=[Depends(require_roles(*SALES_ROLES))])
-def complete_sales_visit_endpoint(visit_id: int, payload: Dict[str, Any] = Body(...)):
-    return ops_service.complete_sales_visit(visit_id, payload)
+@app.post("/api/v1/ops/visits/{visit_id}/complete")
+def complete_sales_visit_endpoint(visit_id: int, payload: Dict[str, Any] = Body(...),
+                                  user: Dict[str, Any] = Depends(require_roles(*SALES_ROLES))):
+    owner = user["email"] if _is_salesman(user) else None
+    res = ops_service.complete_sales_visit(visit_id, payload, owner_email=owner)
+    if res.get("error") == "NOT_FOUND":
+        raise HTTPException(status_code=404, detail="Kunjungan tidak ditemukan.")
+    return res
 
 # --- OPERATIONAL: WAREHOUSE STOCK TRANSFERS ---
 @app.get("/api/v1/ops/transfers", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
@@ -989,7 +1013,10 @@ def create_stock_transfer_endpoint(payload: Dict[str, Any] = Body(...)):
 
 @app.post("/api/v1/ops/transfers/{transfer_no}/receive", dependencies=[Depends(require_roles(*WAREHOUSE_ROLES))])
 def receive_stock_transfer_endpoint(transfer_no: str):
-    return ops_service.receive_stock_transfer(transfer_no)
+    res = ops_service.receive_stock_transfer(transfer_no)
+    if not res.get("success"):
+        raise HTTPException(status_code=404, detail=res.get("message", "Transfer tidak ditemukan."))
+    return res
 
 
 
