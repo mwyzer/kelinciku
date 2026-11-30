@@ -1,3 +1,5 @@
+from urllib.parse import quote
+from app.security import esign_action_sig
 import json
 import urllib.request
 import urllib.parse
@@ -115,8 +117,8 @@ def send_esign_telegram_request(
         f"Silakan klik salah satu tombol tindakan di bawah ini:"
     )
 
-    approve_url = f"{base_url}/api/v1/esign/email-action?doc_id={doc_id}&email={recipient_email}&action=APPROVE"
-    reject_url = f"{base_url}/api/v1/esign/email-action?doc_id={doc_id}&email={recipient_email}&action=REJECT"
+    approve_url = f"{base_url}/api/v1/esign/email-action?doc_id={doc_id}&email={quote(recipient_email)}&action=APPROVE&sig={esign_action_sig(doc_id, recipient_email, 'APPROVE')}"
+    reject_url = f"{base_url}/api/v1/esign/email-action?doc_id={doc_id}&email={quote(recipient_email)}&action=REJECT&sig={esign_action_sig(doc_id, recipient_email, 'REJECT')}"
 
     reply_markup = {
         "inline_keyboard": [

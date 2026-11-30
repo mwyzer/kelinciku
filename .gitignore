@@ -68,3 +68,6 @@ Desktop.ini
 *.log
 npm-debug.log*
 docker-compose.override.yml
+
+# Foto presensi karyawan (data pribadi, jangan di-commit)
+backend/data/attendance_photos/

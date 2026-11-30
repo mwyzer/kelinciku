@@ -126,10 +126,25 @@ def create_sales_check_in(payload: Dict[str, Any]) -> Dict[str, Any]:
     conn.close()
     return {"success": True, "visit_id": visit_id, "status": "CHECKED_IN", "check_in_time": now_str}
 
-def complete_sales_visit(visit_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+def complete_sales_visit(visit_id: int, payload: Dict[str, Any], owner_email: Optional[str] = None) -> Dict[str, Any]:
+    """Selesaikan kunjungan. owner_email diisi -> hanya pemilik kunjungan (anti-IDOR).
+
+    Idempoten: kunjungan yang sudah COMPLETED dikembalikan apa adanya tanpa ditimpa.
+    """
     conn = get_db()
     cur = conn.cursor()
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S WIB")
+
+    cur.execute("SELECT salesman_email, status, check_out_time FROM sales_visits WHERE id = ?", (visit_id,))
+    visit = cur.fetchone()
+    # Kunjungan milik orang lain diperlakukan seperti tidak ada (tidak membocorkan keberadaan ID).
+    if not visit or (owner_email and str(visit["salesman_email"]).lower() != owner_email.lower()):
+        conn.close()
+        return {"success": False, "error": "NOT_FOUND"}
+    if visit["status"] == "COMPLETED":
+        conn.close()
+        return {"success": True, "visit_id": visit_id, "status": "COMPLETED",
+                "check_out_time": visit["check_out_time"], "already_completed": True}
     
     cur.execute("""
         UPDATE sales_visits
@@ -137,7 +152,7 @@ def complete_sales_visit(visit_id: int, payload: Dict[str, Any]) -> Dict[str, An
             check_out_time = ?,
             notes = COALESCE(?, notes),
             order_amount_idr = COALESCE(?, order_amount_idr)
-        WHERE id = ?
+        WHERE id = ? AND status != 'COMPLETED'
     """, (now_str, payload.get("notes"), payload.get("order_amount_idr"), visit_id))
     conn.commit()
     conn.close()
@@ -186,6 +201,7 @@ def create_stock_transfer(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"success": True, "transfer_no": transfer_no, "status": "IN_TRANSIT", "departure_time": now_str}
 
 def receive_stock_transfer(transfer_no: str) -> Dict[str, Any]:
+    """Terima transfer. Idempoten: mutasi stok hanya terjadi sekali walau dipanggil berulang/bersamaan."""
     conn = get_db()
     cur = conn.cursor()
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S WIB")
@@ -196,12 +212,22 @@ def receive_stock_transfer(transfer_no: str) -> Dict[str, Any]:
         conn.close()
         return {"success": False, "message": "Surat Jalan Transfer tidak ditemukan."}
 
+    if transfer["status"] == "RECEIVED":
+        conn.close()
+        return {"success": True, "transfer_no": transfer_no, "status": "RECEIVED",
+                "arrival_time": transfer["arrival_time"], "already_received": True}
+
+    # UPDATE bersyarat = kunci optimistik: hanya satu pemanggil yang memutasi stok.
     cur.execute("""
         UPDATE stock_transfers
         SET status = 'RECEIVED',
             arrival_time = ?
-        WHERE transfer_no = ?
+        WHERE transfer_no = ? AND status != 'RECEIVED'
     """, (now_str, transfer_no))
+    if cur.rowcount == 0:
+        conn.rollback()
+        conn.close()
+        return {"success": True, "transfer_no": transfer_no, "status": "RECEIVED", "already_received": True}
 
     # Mutasi stok di fact_stock (kurang di asal, tambah di tujuan jika record ada)
     cur.execute("""

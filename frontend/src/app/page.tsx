@@ -2,11 +2,30 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { API_BASE } from "../lib/api";
+import { getSession, clearSession, SessionUser } from "../lib/auth";
 
 export default function HomePage() {
   const [activeTab, setActiveTab] = useState("dashboard");
-  const [persona, setPersona] = useState("muhammad.wyzer@gmail.com");
+  const router = useRouter();
+  const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
+  const [persona, setPersona] = useState("");
+
+  useEffect(() => {
+    const session = getSession();
+    if (!session) {
+      router.replace("/login");
+      return;
+    }
+    setSessionUser(session);
+    setPersona(session.email);
+  }, [router]);
+
+  const handleLogout = () => {
+    clearSession();
+    router.replace("/login");
+  };
   const [overview, setOverview] = useState<any>(null);
   const [esignDocs, setEsignDocs] = useState<any[]>([]);
 
@@ -86,15 +105,9 @@ export default function HomePage() {
   const loadDashboardAnalytics = async () => {
     try {
       const [resOverview, resTrends, resBrands] = await Promise.all([
-        fetch(`${API_BASE}/dashboard/overview?start_date=${startDate}&end_date=${endDate}`, {
-          headers: { "X-User-Email": persona }
-        }).then(r => r.json()),
-        fetch(`${API_BASE}/dashboard/charts/daily-trend?start_date=${startDate}&end_date=${endDate}`, {
-          headers: { "X-User-Email": persona }
-        }).then(r => r.json()),
-        fetch(`${API_BASE}/dashboard/breakdown/brand?start_date=${startDate}&end_date=${endDate}`, {
-          headers: { "X-User-Email": persona }
-        }).then(r => r.json())
+        fetch(`${API_BASE}/dashboard/overview?start_date=${startDate}&end_date=${endDate}`).then(r => r.json()),
+        fetch(`${API_BASE}/dashboard/charts/daily-trend?start_date=${startDate}&end_date=${endDate}`).then(r => r.json()),
+        fetch(`${API_BASE}/dashboard/breakdown/brand?start_date=${startDate}&end_date=${endDate}`).then(r => r.json())
       ]);
       setOverview(resOverview);
       setDailyTrends(resTrends || []);
@@ -189,10 +202,12 @@ export default function HomePage() {
   };
 
   useEffect(() => {
+    if (!persona) return;
     loadDashboardAnalytics();
   }, [persona, startDate, endDate]);
 
   useEffect(() => {
+    if (!persona) return;
     loadMasterData();
     loadEsignDocs();
     loadWmsData();
@@ -470,6 +485,14 @@ export default function HomePage() {
   const maxTrendSales = Math.max(...dailyTrends.map(t => t.net_sales_idr || 0), 1);
   const totalBrandSales = brandBreakdown.reduce((acc, curr) => acc + (curr.net_sales_idr || 0), 0) || 1;
 
+  if (!sessionUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F4F5FA] text-slate-400 text-sm">
+        <i className="fa-solid fa-spinner fa-spin mr-2"></i> Memeriksa sesi...
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen bg-[#F4F5FA] font-sans text-[#3A3541]">
       
@@ -663,32 +686,38 @@ export default function HomePage() {
               <i className="fa-brands fa-telegram text-sm w-4"></i>
               <span>Telegram Sales Brief</span>
             </Link>
+
+            <Link
+              href="/kpi"
+              className="flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-semibold text-[#9155FD] hover:bg-violet-50 transition"
+            >
+              <i className="fa-solid fa-bullseye text-sm w-4"></i>
+              <span>KPI Keberhasilan</span>
+            </Link>
+
+            <Link
+              href="/hr"
+              className="flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-semibold text-[#3A3541] hover:bg-slate-50 transition"
+            >
+              <i className="fa-solid fa-user-clock text-sm w-4"></i>
+              <span>HR: Cuti & Presensi</span>
+            </Link>
           </nav>
         </div>
 
-        {/* User Scope / Role Switcher */}
+        {/* Logged-in User */}
         <div className="p-4 border-t border-[rgba(58,53,65,0.08)] bg-[#F9FAFC]">
-          <label className="block text-[10px] uppercase font-bold text-slate-500 mb-1.5 flex items-center justify-between">
-            <span>Pilih Persona:</span>
-            <span className="text-[#8C57FF] font-semibold">{isWarehousePersona ? '📦 Gudang' : '📈 Sales'}</span>
-          </label>
-          <select
-            value={persona}
-            onChange={(e) => setPersona(e.target.value)}
-            className="w-full text-xs bg-white border border-[rgba(58,53,65,0.18)] text-[#3A3541] rounded-lg p-2 focus:ring-1 focus:ring-[#8C57FF] outline-none shadow-sm"
+          <span className="block text-[10px] uppercase font-bold text-slate-500 mb-1">Masuk sebagai</span>
+          <span className="block text-xs font-bold text-[#3A3541] truncate">{sessionUser.full_name}</span>
+          <span className="block text-[11px] text-slate-400 truncate mb-2.5">
+            {sessionUser.role} · {sessionUser.scope_type} {sessionUser.scope_value}
+          </span>
+          <button
+            onClick={handleLogout}
+            className="w-full text-xs font-bold py-2 rounded-lg border border-[#FF4C51]/40 text-[#FF4C51] hover:bg-[#FF4C51]/10 transition"
           >
-            <optgroup label="--- PERSONA SALES (Manajerial & Lapangan) ---">
-              <option value="muhammad.wyzer@gmail.com">Muhammad Wyzer (Head of Sales - Nasional)</option>
-              <option value="budi.santoso@duakelinci.id">Budi Santoso (Field Salesman Jakarta)</option>
-              <option value="eko.prasetyo@duakelinci.id">Eko Prasetyo (Field Salesman Surabaya)</option>
-              <option value="hr.jabar@duakelinci.id">Dedi Kurniawan (Regional Sales Manager Jabar)</option>
-            </optgroup>
-            <optgroup label="--- PERSONA WAREHOUSE (Gudang & FEFO) ---">
-              <option value="bambang.warehouse@duakelinci.id">Bambang Soeprapto (Head of Warehouse)</option>
-              <option value="agus.wh.bdg@duakelinci.id">Agus Setiawan (Warehouse Manager Bandung)</option>
-              <option value="surya.picker@duakelinci.id">Surya Saputra (FEFO Picking Lead Operator)</option>
-            </optgroup>
-          </select>
+            <i className="fa-solid fa-right-from-bracket mr-1.5"></i> Keluar
+          </button>
         </div>
       </aside>
 

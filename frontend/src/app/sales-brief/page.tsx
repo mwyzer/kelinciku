@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import Link from "next/link";
 import { API_BASE } from "../../lib/api";
+import "../../lib/auth";
 
 export default function SalesBriefPage() {
   const [copied, setCopied] = useState(false);

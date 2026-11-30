@@ -1,3 +1,4 @@
+import os
 import datetime
 import random
 import uuid
@@ -340,16 +341,110 @@ def sync_pending_to_qad() -> Dict[str, Any]:
     }
 
 
-def get_fefo_picking_recommendation(warehouse_id: str, sku: str, qty: int) -> Dict[str, Any]:
-    """Alokasi picking FEFO: batch dengan expiry terdekat diambil lebih dulu.
+def _ensure_fefo_tables(cur) -> None:
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS batch_hold (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        warehouse_id TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        batch_no TEXT NOT NULL,
+        reason TEXT,
+        held_by TEXT,
+        held_at TEXT NOT NULL,
+        released_by TEXT,
+        released_at TEXT
+    );
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS fefo_reservation (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        stock_id INTEGER NOT NULL,
+        warehouse_id TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        batch_no TEXT NOT NULL,
+        qty_carton INTEGER NOT NULL,
+        reserved_by TEXT,
+        reserved_at TEXT NOT NULL
+    );
+    """)
 
-    Memakai snapshot stok terbaru gudang+SKU; stok tersedia = on_hand - reserved.
-    """
+
+def hold_batch(warehouse_id: str, sku: str, batch_no: str, reason: str, held_by: str) -> Dict[str, Any]:
+    """Tahan batch (QC/karantina) agar tidak direkomendasikan FEFO."""
     conn = get_db()
     cur = conn.cursor()
+    _ensure_fefo_tables(cur)
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    cur.execute(
+        "INSERT INTO batch_hold (warehouse_id, sku, batch_no, reason, held_by, held_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (warehouse_id, sku, batch_no, reason, held_by, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"success": True, "warehouse_id": warehouse_id, "sku": sku, "batch_no": batch_no, "held_at": now}
+
+
+def release_batch(warehouse_id: str, sku: str, batch_no: str, released_by: str) -> Dict[str, Any]:
+    conn = get_db()
+    cur = conn.cursor()
+    _ensure_fefo_tables(cur)
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    cur.execute(
+        "UPDATE batch_hold SET released_by = ?, released_at = ? "
+        "WHERE warehouse_id = ? AND sku = ? AND batch_no = ? AND released_at IS NULL",
+        (released_by, now, warehouse_id, sku, batch_no),
+    )
+    released = cur.rowcount
+    conn.commit()
+    conn.close()
+    return {"success": released > 0, "released": released}
+
+
+def list_batch_holds(warehouse_id: Optional[str] = None, active_only: bool = True) -> List[Dict[str, Any]]:
+    conn = get_db()
+    cur = conn.cursor()
+    _ensure_fefo_tables(cur)
+    sql = "SELECT * FROM batch_hold WHERE 1=1"
+    params: List[Any] = []
+    if active_only:
+        sql += " AND released_at IS NULL"
+    if warehouse_id:
+        sql += " AND warehouse_id = ?"
+        params.append(warehouse_id)
+    cur.execute(sql + " ORDER BY held_at DESC", params)
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.commit()
+    conn.close()
+    return rows
+
+
+def get_fefo_picking_recommendation(
+    warehouse_id: str,
+    sku: str,
+    qty: int,
+    as_of: Optional[str] = None,
+    min_shelf_days: Optional[int] = None,
+    reserve: bool = False,
+    reserved_by: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Alokasi picking FEFO (US-18): batch dengan expiry terdekat diambil lebih dulu.
+
+    - Snapshot stok terbaru gudang+SKU; stok tersedia = on_hand - reserved.
+    - Batch kedaluwarsa (atau sisa umur < min_shelf_days) dan batch yang ditahan (batch_hold aktif)
+      dilewati dan dilaporkan di `excluded_batches`.
+    - reserve=True menambah qty_reserved_carton agar batch yang sama tidak dialokasikan dua kali.
+    """
+    as_of_date = datetime.date.fromisoformat(as_of) if as_of else datetime.date.today()
+    if min_shelf_days is None:
+        min_shelf_days = int(os.getenv("FEFO_MIN_SHELF_DAYS", "0"))
+    cutoff = as_of_date + datetime.timedelta(days=int(min_shelf_days))
+
+    conn = get_db()
+    cur = conn.cursor()
+    _ensure_fefo_tables(cur)
     cur.execute(
         """
-        SELECT batch_no, expiry_date, qty_on_hand_carton, qty_reserved_carton
+        SELECT id, batch_no, expiry_date, qty_on_hand_carton, qty_reserved_carton
         FROM fact_stock
         WHERE warehouse_id = ? AND sku = ?
           AND date = (SELECT MAX(date) FROM fact_stock WHERE warehouse_id = ? AND sku = ?)
@@ -358,18 +453,35 @@ def get_fefo_picking_recommendation(warehouse_id: str, sku: str, qty: int) -> Di
         (warehouse_id, sku, warehouse_id, sku),
     )
     rows = [dict(r) for r in cur.fetchall()]
-    conn.close()
+    cur.execute(
+        "SELECT batch_no FROM batch_hold WHERE warehouse_id = ? AND sku = ? AND released_at IS NULL",
+        (warehouse_id, sku),
+    )
+    held = {r["batch_no"] for r in cur.fetchall()}
 
-    remaining = max(int(qty), 0)
+    requested = max(int(qty), 0)
+    remaining = requested
     allocations: List[Dict[str, Any]] = []
+    excluded: List[Dict[str, Any]] = []
     for r in rows:
-        if remaining <= 0:
-            break
         available = int(r["qty_on_hand_carton"]) - int(r["qty_reserved_carton"])
-        if available <= 0:
+        expiry = datetime.date.fromisoformat(str(r["expiry_date"])[:10])
+        reason = None
+        if expiry < as_of_date:
+            reason = "EXPIRED"
+        elif expiry < cutoff:
+            reason = "SHORT_SHELF_LIFE"
+        elif r["batch_no"] in held:
+            reason = "ON_HOLD"
+        if reason:
+            excluded.append({"batch_no": r["batch_no"], "expiry_date": r["expiry_date"],
+                             "available_qty": max(available, 0), "reason": reason})
+            continue
+        if remaining <= 0 or available <= 0:
             continue
         take = min(available, remaining)
         allocations.append({
+            "stock_id": r["id"],
             "batch_no": r["batch_no"],
             "expiry_date": r["expiry_date"],
             "available_qty": available,
@@ -377,15 +489,33 @@ def get_fefo_picking_recommendation(warehouse_id: str, sku: str, qty: int) -> Di
         })
         remaining -= take
 
-    allocated = qty - remaining
+    reserved = bool(reserve and allocations)
+    if reserved:
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        for a in allocations:
+            cur.execute(
+                "UPDATE fact_stock SET qty_reserved_carton = qty_reserved_carton + ? WHERE id = ?",
+                (a["allocated_qty"], a["stock_id"]),
+            )
+            cur.execute(
+                "INSERT INTO fefo_reservation (stock_id, warehouse_id, sku, batch_no, qty_carton, reserved_by, reserved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (a["stock_id"], warehouse_id, sku, a["batch_no"], a["allocated_qty"], reserved_by, now),
+            )
+    conn.commit()
+    conn.close()
+
     recommended = ", ".join(f"{a['batch_no']} ({a['allocated_qty']} krt, exp {a['expiry_date']})" for a in allocations)
     return {
         "warehouse_id": warehouse_id,
         "sku": sku,
         "requested_qty": qty,
-        "allocated_qty": allocated,
+        "allocated_qty": requested - remaining,
         "shortage_qty": remaining,
         "fulfilled": remaining == 0,
+        "as_of": as_of_date.isoformat(),
+        "reserved": reserved,
         "fefo_allocations": allocations,
+        "excluded_batches": excluded,
         "recommended_batch": recommended or "Stok tidak tersedia",
     }
